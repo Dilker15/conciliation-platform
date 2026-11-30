@@ -4,7 +4,7 @@ Sistema de conciliación de archivos de liquidaciones (*settlements*) contra tra
 
 > Proyecto personal de portafolio. Los datos usados son de prueba.
 
-![Arquitectura](arquitectura.png)
+![Diagrama de arquitectura de la plataforma de conciliación](screenshots/arquitectura.png)
 
 ## Qué resuelve
 
@@ -17,6 +17,38 @@ Un proveedor de pagos envía un archivo con las liquidaciones del día. La plata
 | `UNMATCHED_BANK_ONLY` | Está en la liquidación pero no hay transacción en la ventana de búsqueda. |
 | `UNMATCHED_FINTECH_ONLY` | Transacción `PENDING` vencida que nunca apareció en una liquidación. |
 | `DECLINED` | Liquidación con estado distinto de `SETTLED`. |
+
+## Galería
+
+Capturas de una ejecución real de la plataforma sobre datos de prueba. Haz clic en cualquier imagen para verla a tamaño completo.
+
+<table>
+  <tr>
+    <td colspan="2" align="center">
+      <a href="screenshots/stepfuncion-workflow.png">
+        <img src="screenshots/stepfuncion-workflow.png" alt="Máquina de estados de conciliación en AWS Step Functions" width="100%">
+      </a>
+      <br>
+      <sub><b>Step Functions &middot; Reconciliation Workflow</b><br>Exporta los <i>settlements</i> a Parquet, lanza las consultas en Athena, espera con <i>polling</i> (<code>WaitForAthena</code>) y aplica los resultados antes de marcar el archivo como conciliado.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top" align="center">
+      <a href="screenshots/observability-cloud-watch-1.png">
+        <img src="screenshots/observability-cloud-watch-1.png" alt="Dashboard de CloudWatch con los eventos del pipeline" width="100%">
+      </a>
+      <br>
+      <sub><b>Trazabilidad por <code>file_id</code></b><br>Eventos del orquestador, validación de registros por <i>chunk</i>, duración de la exportación a Parquet y datos escaneados por cada regla de Athena.</sub>
+    </td>
+    <td width="50%" valign="top" align="center">
+      <a href="screenshots/observability-cloud-watch-2.png">
+        <img src="screenshots/observability-cloud-watch-2.png" alt="Dashboard de CloudWatch con los resultados de conciliación" width="100%">
+      </a>
+      <br>
+      <sub><b>Resultados y rendimiento</b><br>Conciliadas, diferencias, solo banco, solo fintech y declinadas; duraciones por <i>chunk</i> y por archivo, y el trabajo evitado gracias a la idempotencia (<code>file_skipped</code>).</sub>
+    </td>
+  </tr>
+</table>
 
 ## Arquitectura
 
@@ -115,7 +147,7 @@ Las claves de S3 siguen el prefijo `year=YYYY/month=MM/day=DD/…`, del que se o
 
 ## Observabilidad
 
-Logs estructurados en JSON con AWS Lambda Powertools. Cada ejecución incluye `file_id` como clave de correlación, y se registran eventos como `chunk_processed`, `file_finalized`, `athena_queries_started`, `rule_applied` y `file_reconciled`, con duraciones, conteos y bytes escaneados por Athena. Todo se consulta en CloudWatch Logs.
+Logs estructurados en JSON con AWS Lambda Powertools. Cada ejecución incluye `file_id` como clave de correlación, y se registran eventos como `chunk_processed`, `file_finalized`, `athena_queries_started`, `rule_applied` y `file_reconciled`, con duraciones, conteos y bytes escaneados por Athena. Todo se consulta en CloudWatch Logs, con un dashboard que resume el pipeline de punta a punta (ver [Galería](#galería)).
 
 ## Despliegue
 
