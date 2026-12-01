@@ -53,7 +53,7 @@ Capturas de una ejecución real de la plataforma sobre datos de prueba. Haz clic
 ## Arquitectura
 
 ```
-S3 (archivo) → Lambda orquestadora → S3 (chunks .csv.gz) → SQS → Lambda normalize-parser
+S3 (archivo) → Lambda orchestrator → S3 (chunks .csv.gz) → SQS → Lambda normalize-parser
                                                                       │
                                                                       ▼
                                                               DynamoDB (estado)
@@ -68,7 +68,7 @@ S3 (archivo) → Lambda orquestadora → S3 (chunks .csv.gz) → SQS → Lambda 
 ### Flujo de punta a punta
 
 1. Se sube un archivo a S3 (manual o automático).
-2. Una Lambda orquestadora lo divide en *chunks* comprimidos (`.csv.gz`) y publica cada uno en SQS. *(Esta Lambda todavía no está incluida en este repositorio.)*
+2. La Lambda `orchestrator` lo lee en streaming, lo divide en *chunks* comprimidos (`.csv.gz`), los sube a S3 y publica cada uno en SQS en lotes de 10. Calcula el SHA-256 del archivo y lo usa como `file_id`.
 3. `normalize-parser` consume cada chunk, lo descomprime en streaming, valida y normaliza las filas, y guarda *settlements* válidos y errores en DynamoDB.
 4. El chunk que completa el archivo dispara un evento `parserCompleted` en EventBridge, que inicia la máquina de estados.
 5. Step Functions exporta los *settlements* a Parquet, lanza las consultas en Athena, espera con polling, aplica los resultados y marca el archivo como conciliado.
@@ -90,6 +90,7 @@ Cada tarea Lambda tiene política de *retry* con backoff exponencial (`IntervalS
 
 | Carpeta | Función | Empaquetado |
 |---|---|---|
+| `lambdas/orchestrator` | Se dispara con el evento de S3: parte el archivo en *chunks*, los comprime y sube, y los encola en SQS. Registra el archivo en DynamoDB. | ZIP |
 | `lambdas/normalize-parser` | Procesa chunks desde SQS: descomprime, parsea, valida y persiste. Publica el evento al finalizar el archivo. | Imagen de contenedor (ECR) |
 | `lambdas/exporter-parquet` | Lee los *settlements* del archivo desde DynamoDB (paginado) y escribe un Parquet en S3. | Imagen de contenedor (ECR) |
 | `lambdas/start-queries-athena` | Lanza las 4 consultas de conciliación en Athena. | ZIP |
@@ -97,7 +98,7 @@ Cada tarea Lambda tiene política de *retry* con backoff exponencial (`IntervalS
 | `lambdas/apply-results` | Descarga los CSV de resultados de Athena y los escribe en DynamoDB. | ZIP |
 | `lambdas/mark-file-reconciled` | Valida totales y marca el archivo como `RECONCILED`. | ZIP |
 
-Runtime: Python 3.13. Dependencias principales: `boto3`, `pyarrow`, `aws-lambda-powertools`.
+Runtime: Python 3.14 en las Lambdas empaquetadas como ZIP; las imágenes de contenedor usan 3.13 (`normalize-parser`) y 3.12 (`exporter-parquet`). Dependencias principales: `boto3`, `pyarrow`, `aws-lambda-powertools`.
 
 ## Idempotencia y consistencia
 
@@ -140,6 +141,10 @@ Las claves de S3 siguen el prefijo `year=YYYY/month=MM/day=DD/…`, del que se o
 | Variable | Usada por | Descripción |
 |---|---|---|
 | `CONCILIATION_TABLE_NAME` | todas las Lambdas con DynamoDB | Tabla principal |
+| `CHUNK_SIZE` | `orchestrator` | Filas por *chunk* |
+| `QUEUE_NAME` | `orchestrator` | URL de la cola SQS de chunks |
+| `BUCKET_NAME_UPLOAD_CHUNKS` | `orchestrator` | Bucket donde se suben los *chunks* comprimidos |
+| `CHUNK_COUNTER_TABLE_NAME` | `orchestrator` | Tabla de contadores de *chunks* |
 | `BUS_EVENT` | `normalize-parser` | Bus de EventBridge donde se publica `parserCompleted` |
 | `BUCKET_NAME` | `exporter-parquet` | Bucket de destino de los Parquet |
 | `ATHENA_DATABASE` | `start-queries-athena` | Base de datos de Athena |
@@ -183,9 +188,7 @@ docker build -t conciliation-worker .
 - [ ] Timeout global y límite de reintentos para el polling de Athena
 - [ ] Cola de mensajes fallidos (DLQ) en SQS
 - [ ] Alarmas en CloudWatch (fallos de la máquina de estados, DLQ, errores de Lambda)
-- [ ] `Catch` en la máquina de estados para marcar el archivo como fallido
-- [x] Definición de la máquina de estados versionada en el repo (CloudFormation)
 - [ ] Resto de la infraestructura como código (DynamoDB, SQS, S3, EventBridge y Lambdas) con SAM, CDK o Terraform
 - [ ] Habilitar logs de ejecución y trazas de X-Ray en la máquina de estados (hoy `LoggingConfiguration` está en `OFF`)
-- [ ] Extraer `shared_layer` a una Lambda Layer única (hoy está copiada en dos Lambdas debido a que las lambdas estan dockerizadas)
+- [ ] Unificar la versión de Python (hoy conviven 3.14 en las ZIP y 3.13 / 3.12 en las imágenes)
 - [ ] Tests unitarios

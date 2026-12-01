@@ -1,0 +1,4 @@
+-r requirements.txt
+boto3-stubs[s3,dynamodb]==1.43.61
+pytest
+mypy
