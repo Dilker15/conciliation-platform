@@ -75,14 +75,16 @@ S3 (archivo) → Lambda orquestadora → S3 (chunks .csv.gz) → SQS → Lambda 
 
 ### Máquina de estados
 
+La definición está versionada en [`infra/statemachine/template.yaml`](infra/statemachine/template.yaml) (CloudFormation):
+
 ```
 ExportParquetFile → StartAthenaQueries → CheckAthenaQueriesStatus → CheckAthenaStatus (Choice)
                                                                       ├─ SUCCEEDED → ApplyResults → MarkFileReconciled → End
-                                                                      ├─ RUNNING   → Wait 10 s → CheckAthenaQueriesStatus
+                                                                      ├─ RUNNING   → WaitForAthena (10 s) → CheckAthenaQueriesStatus
                                                                       └─ FAILED / Default → AthenaFailed (Fail)
 ```
 
-Cada tarea Lambda tiene política de *retry* con backoff exponencial (`IntervalSeconds: 5`, `BackoffRate: 2`; 3 reintentos en la exportación y 2 en el resto).
+Cada tarea Lambda tiene política de *retry* con backoff exponencial (`IntervalSeconds: 5`, `BackoffRate: 2`; 3 reintentos en la exportación y 2 en el resto). El rol de ejecución solo puede invocar las cinco Lambdas del flujo.
 
 ## Componentes
 
@@ -151,6 +153,22 @@ Logs estructurados en JSON con AWS Lambda Powertools. Cada ejecución incluye `f
 
 ## Despliegue
 
+### Máquina de estados
+
+Se despliega con CloudFormation. Los ARNs de las Lambdas se resuelven con `AWS::Region` y `AWS::AccountId`, así que la plantilla sirve en cualquier cuenta donde ya existan las funciones con esos nombres:
+
+```bash
+aws cloudformation deploy \
+  --template-file infra/statemachine/template.yaml \
+  --stack-name conciliation-reconciliation-workflow \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --region us-east-1
+```
+
+El resto de la infraestructura (tabla de DynamoDB, cola SQS, buckets, la regla de EventBridge que inicia el flujo y las propias Lambdas) todavía se crea a mano; ver [Estado y próximos pasos](#estado-y-próximos-pasos).
+
+### Lambdas
+
 Cada Lambda incluye un workflow de GitHub Actions (`deployment.yaml.disabled`) para desplegar en `us-east-1`. Están desactivados; para usarlos, renómbralos a `.yaml`, configura `AWS_ACCESS_KEY_ID` y `AWS_SECRET_ACCESS_KEY` como *secrets* del repositorio y revisa los nombres de funciones y repositorios ECR.
 
 `normalize-parser` y `exporter-parquet` se construyen como imágenes Docker:
@@ -166,6 +184,8 @@ docker build -t conciliation-worker .
 - [ ] Cola de mensajes fallidos (DLQ) en SQS
 - [ ] Alarmas en CloudWatch (fallos de la máquina de estados, DLQ, errores de Lambda)
 - [ ] `Catch` en la máquina de estados para marcar el archivo como fallido
-- [ ] Infraestructura como código (SAM, CDK o Terraform) y la definición de la máquina de estados versionada en el repo
+- [x] Definición de la máquina de estados versionada en el repo (CloudFormation)
+- [ ] Resto de la infraestructura como código (DynamoDB, SQS, S3, EventBridge y Lambdas) con SAM, CDK o Terraform
+- [ ] Habilitar logs de ejecución y trazas de X-Ray en la máquina de estados (hoy `LoggingConfiguration` está en `OFF`)
 - [ ] Extraer `shared_layer` a una Lambda Layer única (hoy está copiada en dos Lambdas debido a que las lambdas estan dockerizadas)
 - [ ] Tests unitarios

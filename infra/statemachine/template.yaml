@@ -1,0 +1,184 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Reconciliation Workflow: maquina de estados de Step Functions que orquesta la
+  conciliacion de un archivo de liquidaciones (exportar a Parquet, lanzar las
+  consultas de Athena, esperar con polling, aplicar resultados y marcar el
+  archivo como conciliado). Los ARNs de Lambda se resuelven con AWS::Region y
+  AWS::AccountId en el despliegue.
+
+Resources:
+  ReconciliationWorkflow:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: conciliation-reconciliation-workflow
+      StateMachineType: STANDARD
+      RoleArn:
+        Fn::GetAtt:
+          - ReconciliationWorkflowRole
+          - Arn
+      DefinitionSubstitutions:
+        ExporterParquetFunction: conciliation-exporter-parquet
+        StartAthenaQueriesFunction: conciliation-startAthenaQueries
+        CheckAthenaQueriesStatusFunction: conciliation-check-athenaQueries-status
+        ApplyResultsFunction: conciliation-applyReconciliation-results
+        MarkFileReconciledFunction: conciliation-markFile-reconciled
+      Definition:
+        StartAt: ExportParquetFile
+        States:
+          ExportParquetFile:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            OutputPath: $.Payload
+            Parameters:
+              FunctionName: ${ExporterParquetFunction}
+              Payload.$: $
+            Retry:
+              - ErrorEquals:
+                  - States.TaskFailed
+                IntervalSeconds: 5
+                MaxAttempts: 3
+                BackoffRate: 2
+            Next: StartAthenaQueries
+          StartAthenaQueries:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            OutputPath: $.Payload
+            Parameters:
+              FunctionName: ${StartAthenaQueriesFunction}
+              Payload.$: $
+            Retry:
+              - ErrorEquals:
+                  - States.TaskFailed
+                IntervalSeconds: 5
+                MaxAttempts: 2
+                BackoffRate: 2
+            Next: CheckAthenaQueriesStatus
+          CheckAthenaQueriesStatus:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            OutputPath: $.Payload
+            Parameters:
+              FunctionName: ${CheckAthenaQueriesStatusFunction}
+              Payload.$: $
+            Retry:
+              - ErrorEquals:
+                  - States.TaskFailed
+                IntervalSeconds: 5
+                MaxAttempts: 2
+                BackoffRate: 2
+            Next: CheckAthenaStatus
+          CheckAthenaStatus:
+            Type: Choice
+            Choices:
+              - Variable: $.status
+                StringEquals: SUCCEEDED
+                Next: ApplyResults
+              - Variable: $.status
+                StringEquals: RUNNING
+                Next: WaitForAthena
+              - Variable: $.status
+                StringEquals: FAILED
+                Next: AthenaFailed
+            Default: AthenaFailed
+          WaitForAthena:
+            Type: Wait
+            Seconds: 10
+            Next: CheckAthenaQueriesStatus
+          ApplyResults:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            OutputPath: $.Payload
+            Parameters:
+              FunctionName: ${ApplyResultsFunction}
+              Payload.$: $
+            Retry:
+              - ErrorEquals:
+                  - States.TaskFailed
+                IntervalSeconds: 5
+                MaxAttempts: 2
+                BackoffRate: 2
+            Next: MarkFileReconciled
+          MarkFileReconciled:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            OutputPath: $.Payload
+            Parameters:
+              FunctionName: ${MarkFileReconciledFunction}
+              Payload.$: $
+            Retry:
+              - ErrorEquals:
+                  - States.TaskFailed
+                IntervalSeconds: 5
+                MaxAttempts: 2
+                BackoffRate: 2
+            End: true
+          AthenaFailed:
+            Type: Fail
+            Error: AthenaQueryFailed
+            Cause: One or more Athena queries failed or were cancelled.
+      EncryptionConfiguration:
+        Type: AWS_OWNED_KEY
+      LoggingConfiguration:
+        Level: 'OFF'
+        IncludeExecutionData: false
+
+  ReconciliationWorkflowRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: conciliation-reconciliation-workflow-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      MaxSessionDuration: 3600
+
+  LambdaInvokePolicy:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      PolicyName: LambdaInvokeScopedAccess
+      RoleName:
+        Ref: ReconciliationWorkflowRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - lambda:InvokeFunction
+            Resource:
+              - Fn::Sub: 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:conciliation-exporter-parquet'
+              - Fn::Sub: 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:conciliation-startAthenaQueries'
+              - Fn::Sub: 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:conciliation-check-athenaQueries-status'
+              - Fn::Sub: 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:conciliation-applyReconciliation-results'
+              - Fn::Sub: 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:conciliation-markFile-reconciled'
+              - Fn::Sub: 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:conciliation-exporter-parquet:*'
+              - Fn::Sub: 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:conciliation-startAthenaQueries:*'
+              - Fn::Sub: 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:conciliation-check-athenaQueries-status:*'
+              - Fn::Sub: 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:conciliation-applyReconciliation-results:*'
+              - Fn::Sub: 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:conciliation-markFile-reconciled:*'
+
+  XRayAccessPolicy:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      PolicyName: XRayAccess
+      RoleName:
+        Ref: ReconciliationWorkflowRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - xray:PutTraceSegments
+              - xray:PutTelemetryRecords
+              - xray:GetSamplingRules
+              - xray:GetSamplingTargets
+            Resource:
+              - '*'
+
+Outputs:
+  StateMachineArn:
+    Description: ARN de la maquina de estados; usalo como target de la regla de EventBridge que escucha parserCompleted.
+    Value:
+      Ref: ReconciliationWorkflow
