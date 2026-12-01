@@ -172,6 +172,95 @@ aws cloudformation deploy \
 
 El resto de la infraestructura (tabla de DynamoDB, cola SQS, buckets, la regla de EventBridge que inicia el flujo y las propias Lambdas) todavía se crea a mano; ver [Estado y próximos pasos](#estado-y-próximos-pasos).
 
+### Código compartido (Lambda Layer)
+
+El código común a varias Lambdas —modelos, repositorios de DynamoDB y la configuración de
+observabilidad— vive en un solo lugar:
+
+```
+layers/shared/
+  requirements.txt        aws-lambda-powertools
+  scripts/build.sh        genera shared_layer.zip
+  python/shared_layer/    models/ · repositories/ · services/ · utils/
+```
+
+La carpeta `python/` no es opcional: es la estructura que Lambda espera en una Layer de Python
+para que `shared_layer` quede importable desde el código de la función.
+
+Se consume de dos formas distintas, según cómo esté empaquetada cada Lambda:
+
+| Empaquetado | Lambdas | Cómo recibe el código |
+|---|---|---|
+| ZIP | `orchestrator`, `start-queries-athena`, `check-athena-queries-status`, `apply-results`, `mark-file-reconciled` | Lambda Layer adjunta a la función |
+| Imagen de contenedor | `normalize-parser`, `exporter-parquet` | `COPY` dentro de la imagen |
+
+Las imágenes no aparecen en la primera fila porque **Lambda no admite Layers en funciones de tipo
+`Image`**. No es una omisión: es una restricción de la plataforma, y por eso esas dos llevan el
+código compartido dentro de la propia imagen.
+
+> **Pendiente.** Hoy los `Dockerfile` de `normalize-parser` y `exporter-parquet` copian una réplica
+> propia de `shared_layer/` que vive dentro de cada carpeta, no `layers/shared/`. Mientras eso siga
+> así, un cambio en `layers/shared/` debe replicarse a mano en ambas o las versiones divergen.
+
+Como consecuencia, los `requirements.txt` de las cinco Lambdas ZIP son mínimos o están vacíos:
+`aws-lambda-powertools` y `shared_layer` llegan por la Layer, no por el paquete.
+
+#### Publicar una versión nueva
+
+```bash
+cd layers/shared
+./scripts/build.sh          # -> layers/shared/shared_layer.zip
+
+aws lambda publish-layer-version \
+  --layer-name conciliation_shared_layer_with_observability_v2 \
+  --zip-file fileb://shared_layer.zip \
+  --compatible-runtimes python3.14 \
+  --region us-east-1 \
+  --query Version --output text
+```
+
+#### Adjuntarla a las funciones
+
+**Publicar no basta.** Las versiones de Layer son inmutables y cada función apunta a una versión
+fija, así que una Layer recién publicada no cambia nada hasta que se re-apunta cada función. Si se
+omite este paso, las Lambdas siguen ejecutando el código de la versión anterior sin registrar
+ningún error: el fallo es silencioso.
+
+Con el número de versión devuelto por el comando anterior:
+
+```bash
+VERSION=3   # reemplazar por el número que devolvió publish-layer-version
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+LAYER_ARN="arn:aws:lambda:us-east-1:$ACCOUNT:layer:conciliation_shared_layer_with_observability_v2:$VERSION"
+
+for FN in Orchestrator \
+          conciliation-startAthenaQueries \
+          conciliation-check-athenaQueries-status \
+          conciliation-applyReconciliation-results \
+          conciliation-markFile-reconciled; do
+  aws lambda update-function-configuration \
+    --function-name "$FN" \
+    --layers "$LAYER_ARN" \
+    --region us-east-1
+done
+```
+
+Conviene verificar el resultado:
+
+```bash
+aws lambda list-functions --region us-east-1 \
+  --query 'Functions[?PackageType==`Zip`].{Fn:FunctionName,Layers:Layers[].Arn}' --output table
+```
+
+Desplegar código de una Lambda con `aws lambda update-function-code` **no** modifica sus Layers, así
+que los workflows de despliegue habituales no requieren repetir este paso.
+
+#### Crear las funciones desde cero
+
+Al recrear el entorno en una cuenta o región nueva, las cinco Lambdas ZIP nacen sin Layer y fallan
+en el primer arranque con `ImportError: No module named 'shared_layer'`. Hay que publicar la Layer y
+adjuntarla antes de la primera invocación.
+
 ### Lambdas
 
 Cada Lambda incluye un workflow de GitHub Actions (`deployment.yaml.disabled`) para desplegar en `us-east-1`. Están desactivados; para usarlos, renómbralos a `.yaml`, configura `AWS_ACCESS_KEY_ID` y `AWS_SECRET_ACCESS_KEY` como *secrets* del repositorio y revisa los nombres de funciones y repositorios ECR.
@@ -183,12 +272,11 @@ cd lambdas/normalize-parser
 docker build -t conciliation-worker .
 ```
 
-## Estado y próximos pasos
+## próximos pasos
 
-- [ ] Timeout global y límite de reintentos para el polling de Athena
-- [ ] Cola de mensajes fallidos (DLQ) en SQS
-- [ ] Alarmas en CloudWatch (fallos de la máquina de estados, DLQ, errores de Lambda)
-- [ ] Resto de la infraestructura como código (DynamoDB, SQS, S3, EventBridge y Lambdas) con SAM, CDK o Terraform
-- [ ] Habilitar logs de ejecución y trazas de X-Ray en la máquina de estados (hoy `LoggingConfiguration` está en `OFF`)
-- [ ] Unificar la versión de Python (hoy conviven 3.14 en las ZIP y 3.13 / 3.12 en las imágenes)
-- [ ] Tests unitarios
+- Timeout global y límite de reintentos para el polling de Athena
+- Cola de mensajes fallidos (DLQ) en SQS
+- Alarmas en CloudWatch (fallos de la máquina de estados, DLQ, errores de Lambda)
+- Resto de la infraestructura como código (DynamoDB, SQS, S3, EventBridge y Lambdas) con SAM, CDK o Terraform
+- Publicar y adjuntar la Layer desde CI en vez de a mano
+- Tests unitarios
